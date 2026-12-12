@@ -5,6 +5,6 @@ public class OuvrirPinces {
 
 	public static void main(String[] args) {
 		Motor.D.setSpeed(1000);
-		Motor.D.rotate(500); // positif = ouvrir ; 1200 = ouverture complète
+		Motor.D.rotate(300); // positif = ouvrir ; 1200 = ouverture à moitié
 	}
 }
