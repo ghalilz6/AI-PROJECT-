@@ -578,3 +578,518 @@ public class Fonctionnalite {
 		vue = lecturesIdentiques >= LECTURES_COULEUR_STABLES;
 		System.out.println(vue ? "Ligne vue" : "Ligne PAS vue");
 	}
+	// Après un but : se place perpendiculairement au mur adverse, rejoint la ligne noire
+	// du milieu (à 100 cm du mur de gauche) puis se tourne vers les palets.
+	public void rejoindreLigneNoire() {
+		reprendreCapInitial();
+		moteur.setVitesseRotation(36);
+		moteur.tourner(-20);
+
+		List<Float> distancesMur = balayerDistances(40, false);
+		int indice = indiceDistanceMinimale(distancesMur, Double.NEGATIVE_INFINITY, PORTEE_MAX_MUR_CM);
+		if (indice < 0) {
+			indice = 0;
+		}
+		moteur.tourner(-40 + indice * 40.000 / distancesMur.size() + 5);
+		moteur.setCap(0); // le robot est perpendiculaire au mur adverse : on recale le cap
+
+		moteur.setVitesseRotation(72);
+		moteur.tourner(90);
+		moteur.setVitesseRotation(36);
+		Delay.msDelay(500);
+
+		SampleProvider ultrason = capteur.getUltrason().getDistanceMode();
+		float[] echantillon = new float[ultrason.sampleSize()];
+		float distanceMurGauche = lireDistanceCm(ultrason, echantillon);
+
+		moteur.avancer(distanceMurGauche - DISTANCE_MUR_CM);
+		moteur.tourner(90);
+	}
+
+	// =====================================================================
+	// 4. HOMOLOGATION
+	// =====================================================================
+	// Homologation, option 1 : depuis la position de départ (face au but adverse),
+	// sort de notre en-but puis va jusque dans l'en-but adverse.
+	public void homologationBut() {
+		moteur.avancer(DEPART_HORS_EN_BUT_CM);
+		allerVersCouleur(COULEUR_LIGNE_BUT);
+		moteur.avancer(AVANCE_DANS_EN_BUT_CM);
+	}
+
+	// Homologation, option 2 : depuis la position de départ (face au but adverse),
+	// avance vers le centre, cherche le palet (360), le saisit et le dépose dans l'en-but adverse.
+	// Renvoie true si le palet a été saisi et déposé
+	public boolean homologationPaletCentre() {
+		moteur.avancer(APPROCHE_CENTRE_CM);
+		// le palet du centre est DEVANT le robot, alors que la recherche regarde "derrière" (cap 180) :
+		// on décale le cap de 180° le temps de la recherche, pour qu'elle regarde devant
+		moteur.setCap(moteur.getCap() + 180);
+		correctionViseeEnPlus = CORRECTION_VISEE_HOMOLOGATION_DEG;
+		verifierToucher = false; // palet vu et rejoint = on va déposer, même si le capteur n'est pas appuyé
+		boolean tenu = chercherEtAttraperPalet();
+		if (!tenu) {
+			moteur.avancer(30); // deuxième chance un peu plus près
+			tenu = chercherEtAttraperPalet();
+		}
+		correctionViseeEnPlus = 0;
+		verifierToucher = true;
+		moteur.setCap(moteur.getCap() - 180); // on remet le vrai cap (0 = face au but adverse)
+		if (!tenu) {
+			return false;
+		}
+		ramenerPaletAuBut(); // face au but, recalage sur le mur, dépôt sur la ligne blanche
+		return true;
+	}
+
+	// =====================================================================
+	// 5. TOURNOI 1v1 ET DÉFENSE (utilisés par TestET, pas par Match)
+	// Mêmes étapes que chercherEtAttraperPalet, avec 3 sécurités pour ne jamais aller sur le robot adverse :
+	//  1) objet plus large que LARGEUR_MAX_PALET_TOURNOI_DEG -> ignoré ;
+	//  2) avant de partir : la cible bouge (robot immobile) -> abandon ;
+	//  3) pendant l'approche : l'objet se rapproche plus vite que nous -> stop, recul, abandon.
+	// =====================================================================
+	// Version tournoi de chercherEtAttraperPalet. robotDetecte dit si l'abandon vient d'un robot.
+	public boolean chercherEtAttraperPaletTournoi() {
+		robotDetecte = false;
+		double capDepart = moteur.getCap();
+		float[] profilBrut = balayerProfil(360, true);
+		float[] profil = profilBrut.clone();
+		for (int a = 0; a < profil.length; a++) {
+			double ecart = normaliserAngle(capDepart + a - CAP_ZONE_PALETS_DEG);
+			if (Math.abs(ecart) > DEMI_ZONE_PALETS_DEG) {
+				profil[a] = Float.POSITIVE_INFINITY;
+			}
+		}
+		// sécurité 1 : largeur
+		float[] palet = trouverPaletSansMur(profilBrut, profil, LARGEUR_MAX_PALET_TOURNOI_DEG);
+		if (palet == null) {
+			System.out.println("Aucun palet vu");
+			return false;
+		}
+		double angle = normaliserAngle(palet[0]);
+		double distance = palet[1];
+		System.out.println("Palet: " + (int) angle + "deg " + (int) distance + "cm");
+
+		moteur.setVitesseRotation(VITESSE_ROT_DEFAUT);
+		moteur.tourner(angle * FACTEUR_VISEE);
+		distance = viserFin(distance, DEMI_BALAYAGE_FIN_DEG);
+		moteur.tourner(CORRECTION_VISEE_DEG + correctionViseeEnPlus);
+
+		// sécurité 2 : la cible bouge-t-elle ?
+		if (cibleBouge()) {
+			System.out.println("ROBOT: ca bouge");
+			robotDetecte = true;
+			return false;
+		}
+
+		// sécurité 3 : approche surveillée
+		boolean tenu = saisirPaletSurveille(distance + MARGE_APPROCHE_PALET_CM);
+		if (robotDetecte) {
+			System.out.println("ROBOT: il approche");
+			return false;
+		}
+		System.out.println(tenu ? "Palet saisi" : "Palet rate");
+		return tenu;
+	}
+
+	// Version tournoi de chercherEtMarquerPalet.
+	public boolean chercherEtMarquerPaletTournoi() {
+		if (!chercherEtAttraperPaletTournoi()) {
+			return false;
+		}
+		ramenerPaletAuBut();
+		return true;
+	}
+
+	// Comme saisirPalet, mais surveille l'ultrason pendant l'approche : la distance devrait baisser
+	// exactement de ce qu'on a parcouru. Si l'objet est plus proche que prévu (3 mesures d'affilée),
+	// c'est qu'il vient vers nous : stop, pinces fermées, recul, et robotDetecte = true.
+	// Les mesures sous 20 cm sont ignorées (pinces / capteur bloqué de près).
+	private boolean saisirPaletSurveille(double distanceMaxCm) {
+		SampleProvider toucher = capteur.getTouche().getTouchMode();
+		float[] echToucher = new float[toucher.sampleSize()];
+		SampleProvider ultrason = capteur.getUltrason().getDistanceMode();
+		float[] echUltrason = new float[ultrason.sampleSize()];
+		boolean touche = false;
+		int alertes = 0;
+
+		float depart = distanceMediane(ultrason, echUltrason);
+		moteur.setPincesOuvertes(false);
+		moteur.ouvrirPinces(OUVERTURE_PINCES_SAISIE);
+		moteur.setVitesseLineaire(VITESSE_APPROCHE_PALET);
+		moteur.debutMesureRotation(); // remet à zéro la distance parcourue
+		moteur.avancerAsync(distanceMaxCm);
+		while (!Button.ENTER.isDown() && moteur.isMoving()) {
+			toucher.fetchSample(echToucher, 0);
+			if (echToucher[0] > 0.5f) {
+				touche = true;
+				break;
+			}
+			float d = lireDistanceCm(ultrason, echUltrason);
+			if (!Float.isInfinite(depart) && !Float.isInfinite(d) && d > 20) {
+				double attendu = depart - moteur.distanceDepuisDebut();
+				alertes = d < attendu - SEUIL_OBJET_QUI_APPROCHE_CM ? alertes + 1 : 0;
+				if (alertes >= 3) {
+					robotDetecte = true;
+					break;
+				}
+			}
+			attendre(10);
+		}
+		moteur.stop();
+		moteur.fermerPinces();
+		moteur.setVitesseLineaire(VITESSE_LIN_DEFAUT);
+		if (robotDetecte) {
+			moteur.avancer(-RECUL_ROBOT_CM);
+			return false;
+		}
+		return touche || !VERIFIER_PALET_AVEC_TOUCHER || !verifierToucher;
+	}
+
+	// Robot immobile : mesure droit devant, attend 0,5 s, remesure. Si la distance a changé, la cible bouge.
+	private boolean cibleBouge() {
+		SampleProvider ultrason = capteur.getUltrason().getDistanceMode();
+		float[] echantillon = new float[ultrason.sampleSize()];
+		float d1 = distanceMediane(ultrason, echantillon);
+		attendre(500);
+		float d2 = distanceMediane(ultrason, echantillon);
+		System.out.println("Immobile? " + (Float.isInfinite(d1) ? "-" : String.valueOf((int) d1)) + " -> "
+				+ (Float.isInfinite(d2) ? "-" : String.valueOf((int) d2)));
+		if (Float.isInfinite(d1) || Float.isInfinite(d2)) {
+			return false; // rien de fiable devant : on ne conclut pas
+		}
+		return Math.abs(d2 - d1) > TOLERANCE_IMMOBILE_CM;
+	}
+
+	// Médiane de 5 mesures ultrason (cm) : enlève les mesures parasites.
+	private float distanceMediane(SampleProvider ultrason, float[] echantillon) {
+		float[] m = new float[5];
+		for (int i = 0; i < m.length; i++) {
+			m[i] = lireDistanceCm(ultrason, echantillon);
+			attendre(30);
+		}
+		Arrays.sort(m);
+		return m[2];
+	}
+
+	// Après 6 palets marqués, fait des allers-retours sur la ligne blanche de notre camp
+	// pour bloquer les robots adverses qui arrivent avec un palet.
+	public void jouerDefense() {
+		rejoindreLigneNoire();
+		allerVersCouleur(COULEUR_LIGNE_BUT);
+		moteur.tourner(90);
+		moteur.avancer(DISTANCE_MUR_CM);
+
+		while (!Button.ESCAPE.isDown()) {
+			moteur.avancer(-DISTANCE_MUR_CM * 2);
+			moteur.avancer(DISTANCE_MUR_CM * 2);
+		}
+	}
+
+	// =====================================================================
+	// 6. BALAYAGE ULTRASON ET ANALYSE DU PROFIL
+	// Un balayage donne un profil : profil[a] = distance vue après avoir tourné de a degrés.
+	// Le palet visé est l'objet le plus proche ; un objet trop large est un mur.
+	// =====================================================================
+	// Tourne sur place de angleTotal degrés (positif = vers la gauche, négatif = vers la droite) en mesurant la distance.
+	// Résultat : profil[a] = plus petite distance (cm) vue après avoir tourné de a degrés depuis la direction
+	// de départ, dans le sens du balayage (Infinity si aucune mesure). L'angle est lu sur les compte-tours des roues.
+	// Pour angleTotal = 360, le profil a 360 cases et le robot revient dans sa direction de départ.
+	private float[] balayerProfil(int angleTotal, boolean afficher) {
+		SampleProvider ultrason = capteur.getUltrason().getDistanceMode();
+		float[] echantillon = new float[ultrason.sampleSize()];
+		boolean tourComplet = Math.abs(angleTotal) >= 360;
+		int taille = tourComplet ? 360 : Math.abs(angleTotal) + 1;
+		float[] profil = new float[taille];
+		Arrays.fill(profil, Float.POSITIVE_INFINITY);
+		int nbMesures = 0;
+		int nbMesuresFinies = 0;
+		float minimum = Float.POSITIVE_INFINITY;
+
+		moteur.setVitesseRotation(VITESSE_ROT_BALAYAGE);
+		moteur.debutMesureRotation();
+		moteur.tournerAsync(angleTotal);
+		while (moteur.isMoving()) {
+			float d = lireDistanceCm(ultrason, echantillon);
+			// la mesure date d'un peu avant : on la range à l'angle où le robot était à ce moment-là
+			int a = (int) Math.round(Math.max(0, moteur.angleTourneDepuisDebut() - VITESSE_ROT_BALAYAGE * RETARD_ULTRASON_S));
+			a = tourComplet ? a % 360 : Math.min(a, taille - 1);
+			if (d < profil[a]) {
+				profil[a] = d;
+			}
+			nbMesures++;
+			if (!Float.isInfinite(d)) {
+				nbMesuresFinies++;
+				minimum = Math.min(minimum, d);
+			}
+			attendre(10);
+		}
+		moteur.setVitesseRotation(VITESSE_ROT_DEFAUT);
+
+		if (afficher) {
+			// diagnostic : si "vues" est proche de 0, l'ultrason ne voit rien
+			System.out.println("Mesures:" + nbMesures + " vues:" + nbMesuresFinies);
+			System.out.println("Min: " + (int) minimum + " cm");
+			System.out.println("Tour mesure: " + (int) moteur.angleTourneDepuisDebut());
+		}
+		return profil;
+	}
+
+	// Visée fine : balaye de -demiAngle à +demiAngle (vers la gauche) puis revient de +demiAngle à -demiAngle
+	// (vers la droite), et se tourne vers le MILIEU des deux positions trouvées. Le retard de l'ultrason
+	// décale la première vers la gauche et la seconde vers la droite d'autant : la moyenne l'annule.
+	// Seules les mesures à ± TOLERANCE_VISEE_FIN_CM de la distance attendue sont gardées.
+	// Renvoie la distance mesurée du palet (ou distanceAttendue si rien n'est retrouvé)
+	private double viserFin(double distanceAttendue, int demiAngle) {
+		moteur.tourner(-demiAngle);
+
+		// aller vers la gauche : la case i correspond à la direction -demiAngle + i
+		float[] versGauche = garderDistance(balayerProfil(2 * demiAngle, false), distanceAttendue);
+		float[] trouveG = trouverPlusProche(versGauche, false);
+		// retour vers la droite : la case i correspond à la direction +demiAngle - i
+		float[] versDroite = garderDistance(balayerProfil(-2 * demiAngle, false), distanceAttendue);
+		float[] trouveD = trouverPlusProche(versDroite, false);
+		moteur.setVitesseRotation(VITESSE_ROT_DEFAUT);
+		// le robot est revenu à -demiAngle
+
+		double cible;
+		double distance;
+		if (trouveG != null && trouveD != null) {
+			cible = ((-demiAngle + trouveG[0]) + (demiAngle - trouveD[0])) / 2;
+			distance = Math.min(trouveG[1], trouveD[1]);
+		} else if (trouveG != null) {
+			cible = -demiAngle + trouveG[0];
+			distance = trouveG[1];
+		} else if (trouveD != null) {
+			cible = demiAngle - trouveD[0];
+			distance = trouveD[1];
+		} else {
+			moteur.tourner(demiAngle); // rien retrouvé : on reprend la direction d'avant
+			System.out.println("Vise fin: rien");
+			return distanceAttendue;
+		}
+		moteur.tourner(cible + demiAngle);
+		System.out.println("Vise fin: " + (int) cible + "deg " + (int) distance + "cm");
+		return distance;
+	}
+
+	// Tourne de angle degrés en mesurant la distance en continu.
+	// Renvoie la liste des distances (cm) relevées pendant la rotation
+	private List<Float> balayerDistances(int angle, boolean afficher) {
+		SampleProvider ultrason = capteur.getUltrason().getDistanceMode();
+		float[] echantillon = new float[ultrason.sampleSize()];
+		List<Float> distances = new ArrayList<Float>();
+
+		moteur.tournerAsync(angle);
+		while (moteur.isMoving()) {
+			distances.add(lireDistanceCm(ultrason, echantillon));
+			if (afficher) {
+				int dernier = distances.size() - 1;
+				System.out.println(dernier + "- " + distances.get(dernier));
+			}
+		}
+		return distances;
+	}
+
+	// Lit une mesure du capteur ultrason et la convertit en cm (Infinity si rien n'est vu).
+	private static float lireDistanceCm(SampleProvider source, float[] echantillon) {
+		source.fetchSample(echantillon, 0);
+		return echantillon[0] * 100;
+	}
+
+	// Vrai si la distance est un objet à portée de palet.
+	private static boolean aPortee(float d) {
+		return !Float.isInfinite(d) && !Float.isNaN(d) && d >= PORTEE_MIN_PALET_CM && d <= PORTEE_MAX_PALET_CM;
+	}
+
+	// Trouve l'objet le plus proche dans le profil et renvoie le centre de cet objet
+	// (les degrés voisins où la distance reste à moins de TOLERANCE_OBJET_CM du minimum).
+	// circulaire : true pour un profil de 360 (le degré 359 touche le degré 0)
+	// Renvoie {angle en degrés depuis le début du balayage, distance en cm}, ou null si rien à portée
+	private static float[] trouverPlusProche(float[] profil, boolean circulaire) {
+		int n = profil.length;
+		int iMin = -1;
+		for (int i = 0; i < n; i++) {
+			if (aPortee(profil[i]) && (iMin < 0 || profil[i] < profil[iMin])) {
+				iMin = i;
+			}
+		}
+		if (iMin < 0) {
+			return null;
+		}
+		float dMin = profil[iMin];
+		int gauche = etendreObjet(profil, iMin, -1, dMin, circulaire);
+		int droite = etendreObjet(profil, iMin, +1, dMin, circulaire);
+		return new float[] { (gauche + droite) / 2.0f, dMin };
+	}
+
+	// Comme trouverPlusProche, mais si l'objet le plus proche est trop large (il continue sur plus de
+	// LARGEUR_MAX_PALET_DEG dans le profil complet), c'est un mur : on l'enlève et on prend le suivant.
+	// profilBrut : le profil complet du 360 (pour mesurer la vraie largeur des objets)
+	// profilZone : le profil limité à la zone des palets (modifié : les murs y sont effacés)
+	private static float[] trouverPaletSansMur(float[] profilBrut, float[] profilZone) {
+		return trouverPaletSansMur(profilBrut, profilZone, LARGEUR_MAX_PALET_DEG);
+	}
+
+	// Même chose avec une largeur maximale choisie (tournoi : plus stricte pour écarter le robot adverse).
+	private static float[] trouverPaletSansMur(float[] profilBrut, float[] profilZone, int largeurMax) {
+		for (int essai = 0; essai < 10; essai++) {
+			float[] candidat = trouverPlusProche(profilZone, true);
+			if (candidat == null) {
+				return null;
+			}
+			int centre = Math.round(candidat[0]);
+			int gauche = etendreObjet(profilBrut, centre, -1, candidat[1], true);
+			int droite = etendreObjet(profilBrut, centre, +1, candidat[1], true);
+			int largeur = droite - gauche + 1;
+			// diagnostic à l'écran : angle (0 = face au mur adverse), distance, largeur, décision
+			System.out.println("Obj " + (int) normaliserAngle(candidat[0]) + "d " + (int) candidat[1] + "cm l" + largeur
+					+ (largeur <= largeurMax ? " PALET" : " MUR"));
+			if (largeur <= largeurMax) {
+				return candidat;
+			}
+			for (int i = gauche; i <= droite; i++) {
+				profilZone[((i % 360) + 360) % 360] = Float.POSITIVE_INFINITY; // c'est un mur : on l'efface
+			}
+		}
+		return null;
+	}
+
+	// Avance depuis depart dans le sens donné tant qu'on reste sur le même objet ; renvoie le dernier degré de l'objet (non ramené).
+	private static int etendreObjet(float[] profil, int depart, int sens, float dMin, boolean circulaire) {
+		int n = profil.length;
+		int dernier = depart;
+		int trous = 0;
+		for (int k = 1; k < n / 2; k++) {
+			int i = depart + sens * k;
+			if (!circulaire && (i < 0 || i >= n)) {
+				break;
+			}
+			float d = profil[((i % n) + n) % n];
+			if (!Float.isInfinite(d) && d <= dMin + TOLERANCE_OBJET_CM) {
+				dernier = i;
+				trous = 0;
+			} else if (Float.isInfinite(d) && trous < TROUS_MAX_DEG) {
+				trous++;
+			} else {
+				break;
+			}
+		}
+		return dernier;
+	}
+
+	// Efface (Infinity) les mesures qui ne sont pas à ± TOLERANCE_VISEE_FIN_CM de la distance attendue.
+	private static float[] garderDistance(float[] profil, double distanceAttendue) {
+		for (int a = 0; a < profil.length; a++) {
+			if (Math.abs(profil[a] - distanceAttendue) > TOLERANCE_VISEE_FIN_CM) {
+				profil[a] = Float.POSITIVE_INFINITY;
+			}
+		}
+		return profil;
+	}
+
+	// Indice du centre de la zone où la distance est minimale (à TOLERANCE_MUR_CM près), -1 si rien de mesuré.
+	private static int centreDuMinimum(float[] profil) {
+		float min = Float.POSITIVE_INFINITY;
+		for (float d : profil) {
+			if (d >= PORTEE_MIN_PALET_CM && d <= PORTEE_MAX_MUR_CM && d < min) {
+				min = d;
+			}
+		}
+		if (Float.isInfinite(min)) {
+			return -1;
+		}
+		int premier = -1;
+		int dernier = -1;
+		for (int i = 0; i < profil.length; i++) {
+			if (profil[i] <= min + TOLERANCE_MUR_CM) {
+				if (premier < 0) {
+					premier = i;
+				}
+				dernier = i;
+			}
+		}
+		return (premier + dernier) / 2;
+	}
+
+	// Cherche l'indice de la plus petite distance comprise dans l'intervalle [min, max[.
+	// Renvoie l'indice trouvé, ou -1 si aucune distance ne convient
+	private static int indiceDistanceMinimale(List<Float> distances, double min, double max) {
+		double meilleure = max;
+		int indice = -1;
+		for (int j = 0; j < distances.size(); j++) {
+			float valeur = distances.get(j);
+			if (valeur < meilleure && valeur >= min) {
+				meilleure = valeur;
+				indice = j;
+			}
+		}
+		return indice;
+	}
+
+	// =====================================================================
+	// 7. DIAGNOSTICS (tests)
+	// =====================================================================
+	// Diagnostic brut : fait un 360 et renvoie, pour chaque tranche de 10° (0-9°, 10-19°...), la plus petite
+	// distance mesurée en cm (Infinity si rien). Aucun calcul d'objet : ce que voit vraiment le capteur.
+	public float[] profilBrutParTranche() {
+		float[] profil = balayerProfil(360, false);
+		float[] tranches = new float[36];
+		for (int t = 0; t < 36; t++) {
+			float min = Float.POSITIVE_INFINITY;
+			for (int k = 0; k < 10; k++) {
+				min = Math.min(min, profil[t * 10 + k]);
+			}
+			tranches[t] = min;
+		}
+		return tranches;
+	}
+
+	// Diagnostic (ne bouge pas après le tour) : fait un 360 et affiche les objets vus, du plus proche au plus loin :
+	// direction (0 = direction de départ, positif = gauche), distance, largeur en degrés.
+	// Sert à mesurer la différence entre un palet et un robot adverse.
+	public void scannerEtAfficherObjets() {
+		float[] profil = balayerProfil(360, false);
+		float[] restant = profil.clone();
+		LCD.clear();
+		for (int n = 0; n < 6; n++) {
+			float[] objet = trouverPlusProche(restant, true);
+			if (objet == null) {
+				break;
+			}
+			int centre = Math.round(objet[0]);
+			int gauche = etendreObjet(profil, centre, -1, objet[1], true);
+			int droite = etendreObjet(profil, centre, +1, objet[1], true);
+			System.out.println((int) normaliserAngle(objet[0]) + "deg " + (int) objet[1] + "cm l" + (droite - gauche + 1));
+			for (int i = gauche - 3; i <= droite + 3; i++) {
+				restant[((i % 360) + 360) % 360] = Float.POSITIVE_INFINITY;
+			}
+		}
+	}
+
+	// =====================================================================
+	// 8. OUTILS INTERNES
+	// =====================================================================
+	// Pause qui ignore proprement l'interruption.
+	private static void attendre(long ms) {
+		try {
+			Thread.sleep(ms);
+		} catch (InterruptedException e) {
+			e.printStackTrace();
+		}
+	}
+
+	// Ramène un angle entre -180 et 180.
+	private static double normaliserAngle(double angle) {
+		angle = angle % 360;
+		if (angle > 180) {
+			angle -= 360;
+		} else if (angle <= -180) {
+			angle += 360;
+		}
+		return angle;
+	}
+}
+
+	
