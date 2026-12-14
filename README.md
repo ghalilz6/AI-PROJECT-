@@ -60,5 +60,5 @@ La stratégie, les choix techniques et les tests sont détaillés dans le dossie
 
 - [Cahier des charges](<docs/cahier des charges IA.pdf>)
 - [Plan de développement](docs/Plan_de_developpement.pdf)
-- [Plan de tests](docs/Plan_de_tests_final.pdf)
+- [Plan de tests](docs/Plan_de_tests.pdf)
 - [Rapport final](docs/Rapport_final.pdf)
